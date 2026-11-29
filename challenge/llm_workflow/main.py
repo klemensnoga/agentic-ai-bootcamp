@@ -21,7 +21,6 @@ from pathlib import Path
 from .mcp_http_client import MCPHTTPCLIENT
 
 skills_dir = Path(__file__).parent.parent.resolve() / 'qna_agent' / 'skills'
-chinook_db_path = Path(__file__).parent.resolve() / "chinook.db"
 
 model_id='nvidia/llama-3.3-nemotron-super-49b-v1'
 
@@ -92,56 +91,116 @@ async def refund_agent(state:State,config: RunnableConfig):
     system_message = SystemMessage(content=gather_info_instructions)
     messages =  convert_to_openai_messages([system_message,*state['messages']])
 
-    mcp_client = MCPHTTPCLIENT(mcp_server_url)
-    await mcp_client.connect()
+    # async with MCPClient(server_params) as mcp_client:
+    async with MCPHTTPCLIENT(mcp_server_url) as mcp_client:
+        res_list_tools = await mcp_client.session.list_tools()
 
-    ## TODO
-    ## list tools, format tools to openai function calling schema, get response from NVIDIA NIM/LLM
-
-    if stop_reason == 'tool_calls':
-        for tool_call in response.choices[0].message.tool_calls:
-            
-            ## TODO
-            ## Implement tool calling
-            
-            if tool_name == 'invoice_refund':
-                content = f"You have been refunded a total of: ${result}. Is there anything else I can help with?"
-                followup = content
-                output = {
-                    "messages": [tool_message,{"role": "assistant", "content": content}],
-                    "followup": followup,
+        available_tools = [{
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": {
+                    **tool.inputSchema
                 }
-            elif tool_name == 'invoice_lookup':
-                result = json.loads(tool_result.content[0].text)
-                if not result:
-                    content = "We did not find any purchases associated with the information you've provided. Are you sure you've entered all of your information correctly?"
+            }
+        } for tool in res_list_tools.tools]
+
+        response = await openAI_client.chat.completions.create(
+            model=model_id,
+            messages=messages,
+            tools=available_tools,
+            tool_choice="auto",
+            stream=False
+        )
+
+        stop_reason = (
+            "tool_calls"
+            if response.choices[0].message.tool_calls is not None
+            else response.choices[0].finish_reason
+        )
+
+        if stop_reason == 'tool_calls':
+            output = None
+            for tool_call in response.choices[0].message.tool_calls:
+                tool_name = tool_call.function.name
+                arguments = (
+                    json.loads(tool_call.function.arguments)
+                    if isinstance(tool_call.function.arguments, str)
+                    else tool_call.function.arguments
+                )
+
+                if tool_name == 'invoice_refund':
+                    mock = config.get("configurable", {}).get("env", "prod") == "test"
+                    arguments['mock'] = mock
+
+                # Execute tool call
+                print(f"[Calling tool {tool_name} with args {arguments}]")
+                tool_result = await mcp_client.session.call_tool(tool_name, arguments)
+                result_text = tool_result.content[0].text if tool_result.content else ""
+                result = result_text
+                
+                tool_message = {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "name": tool_name,
+                    "content": result_text
+                }
+                
+                if tool_name == 'invoice_refund':
+                    content = f"You have been refunded a total of: ${result_text}. Is there anything else I can help with?"
                     followup = content
                     output = {
                         "messages": [tool_message,{"role": "assistant", "content": content}],
                         "followup": followup,
                     }
+                elif tool_name == 'invoice_lookup':
+                    try:
+                        result = json.loads(result_text)
+                    except (json.JSONDecodeError, TypeError):
+                        # The server returned an error (e.g. missing arguments)
+                        # rather than a JSON list of invoice lines.
+                        result = None
+                    if not result:
+                        content = "We did not find any purchases associated with the information you've provided. Are you sure you've entered all of your information correctly?"
+                        followup = content
+                        output = {
+                            "messages": [tool_message,{"role": "assistant", "content": content}],
+                            "followup": followup,
+                        }
+                    else:
+                        content = f"Which of the following purchases would you like to be refunded for?\n\n```json{json.dumps(result, indent=2)}\n```"
+                        followup = f"Which of the following purchases would you like to be refunded for?\n\n{tabulate(result, headers='keys')}"
+                        output = {
+                            "messages": [tool_message,{"role": "assistant", "content": content}],
+                            "followup": followup,
+                            "invoice_line_ids": [item["invoice_line_id"] for item in result],
+                        }
                 else:
-                    content = f"Which of the following purchases would you like to be refunded for?\n\n```json{json.dumps(result, indent=2)}\n```"
-                    followup = f"Which of the following purchases would you like to be refunded for?\n\n{tabulate(result, headers='keys')}"
+                    content = f"The tool '{tool_name}' is not supported by the invoice server."
                     output = {
                         "messages": [tool_message,{"role": "assistant", "content": content}],
-                        "followup": followup,
-                        "invoice_line_ids": [item["invoice_line_id"] for item in result],
+                        "followup": content,
                     }
-            
-    elif stop_reason == 'stop':
-        output = {
-            "messages": [{"role": "assistant", "content": response.choices[0].message.content}]
-        }
 
-    else:
-        output = {
-            "messages": [{"role": "assistant", "content": f"unknown error with stop reason {stop_reason}"}]
-        }
+            if output is None:
+                content = "I was not able to determine which purchase you would like to refund. Could you please provide your first name, last name, and phone number?"
+                output = {
+                    "messages": [{"role": "assistant", "content": content}],
+                    "followup": content,
+                }
+
+        elif stop_reason == 'stop':
+            output = {
+                "messages": [{"role": "assistant", "content": response.choices[0].message.content}]
+            }
     
-    await mcp_client.cleanup()
+        else:
+            output = {
+                "messages": [{"role": "assistant", "content": f"unknown error with stop reason {stop_reason}"}]
+            }
 
-    return output
+        return output
 
 class UserIntent(BaseModel):
     """The user's current intent in the conversation"""
@@ -183,11 +242,16 @@ def compile_followup(state: State) -> dict:
 def create_workflow(memory):
     # Agent definition
     workflow = StateGraph(State)
-    
-    ## TODO
-    ## Define nodes and edges for graph
+    workflow.add_node("intent_classifier",intent_classifier)
+    workflow.add_node("qna_agent",qna_agent)
+    workflow.add_node("refund_agent", refund_agent)
+    workflow.add_node(compile_followup)
+
+    workflow.set_entry_point("intent_classifier")
+    workflow.add_edge("qna_agent", "compile_followup")
+    workflow.add_edge("refund_agent", "compile_followup")
+    workflow.add_edge("compile_followup", END)
 
     app = workflow.compile(checkpointer=memory)
 
     return app
-

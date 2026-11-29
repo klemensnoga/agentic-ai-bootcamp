@@ -93,7 +93,13 @@ class SkillMiddleware(AgentMiddleware):
 
 def create_sql_agent(skills_dir,inf_url,nvidia_api_key,debug=False):
     model_id = "openai/gpt-oss-120b"
-    nvidia_model = init_chat_model(model=model_id,base_url=inf_url,api_key=nvidia_api_key,model_provider="nvidia")
+    nvidia_model = init_chat_model(
+        model=model_id,
+        base_url=inf_url,
+        api_key=nvidia_api_key,
+        model_provider="nvidia",
+        timeout=180,
+    )
     # Create the agent with skill support
     agent = create_agent(
         nvidia_model,
